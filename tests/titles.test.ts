@@ -2,7 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { PREDECESSOR_KEY, WORKSPACE_PREFIX_KEY } from "paseo-plugin-core";
+import { WORKSPACE_PREFIX_KEY } from "paseo-plugin-core/contracts/better-projects";
+import { PREDECESSOR_KEY } from "paseo-plugin-core/contracts/continuity";
+import { SET_WORKSPACE_TITLE } from "paseo-plugin-core/contracts/workspace-titles";
 import type { Adapter } from "paseo-plugin-core/runtime";
 import { type Hooks, ModuleHost } from "paseo-plugin-core/runtime/modules";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -451,7 +453,7 @@ async function titleAdapter(hooks?: Hooks): Promise<Pick<Adapter, "invoke">> {
   const id = "hypnotox-workspace-titles";
   await host.start([
     { id, feature: titleFeature },
-    { id: "policy", feature: { hooks: { "workspace.title.set": hooks ?? {} } } },
+    { id: "policy", feature: { hooks: { [SET_WORKSPACE_TITLE.name]: hooks ?? {} } } },
   ]);
   onTestFinished(() => host.close());
   return {
@@ -553,6 +555,31 @@ describe("TitleCoordinator", () => {
     expect(fake.metadataWrites).toEqual([]);
     expect(fake.workspaceTitleWrites).toEqual([]);
     expect(fake.renames).toEqual([]);
+  });
+
+  it.each([
+    ["PBP - PBP - Fix auth", "PBP - Fix auth"],
+    ["PBP - PBP -", "PBP -"],
+  ])("preserves the second prefix in %s through a write and read", async (workspace, topic) => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "PBP - Old",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+    );
+    fake.putAgent(makeAgent({ id: "a1" }));
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
+    onTestFinished(() => coord.stop());
+    const api = fake.api();
+    const caller = { id: "a1", workspaceId: "wks_1" };
+    const result = await coord.handleSetTitles({ workspace }, caller, api);
+    expect(result.isError, result.text).toBeFalsy();
+    expect(fake.workspaceTitleWrites).toEqual([{ workspaceId: "wks_1", title: workspace }]);
+    const inspect = await coord.handleSetTitles({}, caller, api);
+    expect(inspect.text).toContain(`Workspace: "${topic}" (displayed as "${workspace}")`);
+    expect(fake.agents.get("a1")?.title).toBe(`#1 - ${topic}`);
   });
 
   it("writes the guarded transformed topic exactly once", async () => {
@@ -1593,6 +1620,16 @@ describe("project-prefixed workspaces (Better Projects compatibility)", () => {
       api,
     );
     expect(writeBare.isError).toBe(true);
+    const writeBlank = await coord.handleSetTitles(
+      { workspace: "   ", agentPrefix: "Reviewer" },
+      { id: "a1", workspaceId: "wks_1" },
+      api,
+    );
+    expect(writeBlank.isError).toBe(true);
+    expect(fake.workspaceTitleWrites).toEqual([
+      { workspaceId: "wks_1", title: "PBP - Implement OAuth" },
+      { workspaceId: "wks_1", title: "PBP - Fix tokens" },
+    ]);
     expect(fake.metadataWrites.length).toBe(metaWritesBefore);
     expect(fake.workspaces.get("wks_1")?.title).toBe("PBP - Fix tokens");
 
@@ -1663,6 +1700,10 @@ describe("project-prefixed workspaces (Better Projects compatibility)", () => {
       api,
     );
     expect(nextWrite.isError).toBeFalsy();
+    expect(fake.workspaceTitleWrites).toEqual([
+      { workspaceId: "wks_new", title: "PBP - Kickoff" },
+      { workspaceId: "wks_new", title: "Next topic" },
+    ]);
     expect(fake.workspaces.get("wks_new")?.title).toBe("Next topic");
     expect(fake.agents.get("a1")?.title).toBe("#1 - Next topic");
 

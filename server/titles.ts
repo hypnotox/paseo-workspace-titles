@@ -1,9 +1,9 @@
 import {
   normalizeWorkspaceText,
-  predecessorOf,
   readWorkspaceTopic,
   WORKSPACE_PREFIX_KEY,
-} from "paseo-plugin-core";
+} from "paseo-plugin-core/contracts/better-projects";
+import { predecessorOf } from "paseo-plugin-core/contracts/continuity";
 import type { JsonValue, PaseoAgent, PaseoWorkspace } from "./paseo-types.js";
 
 export const PREFIX_METADATA_KEY = "workspace-titles.prefix";

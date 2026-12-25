@@ -1,11 +1,12 @@
 import { type AgentToolResult, defineAgentTool } from "@getpaseo/plugin/server";
+import { errorMessage } from "paseo-plugin-core";
 import {
-  errorMessage,
-  predecessorOf,
   readWorkspaceTopic,
   WORKSPACE_PREFIX_SEPARATOR,
-} from "paseo-plugin-core";
-import type { Adapter } from "paseo-plugin-core/runtime";
+} from "paseo-plugin-core/contracts/better-projects";
+import { predecessorOf } from "paseo-plugin-core/contracts/continuity";
+import { SET_WORKSPACE_TITLE } from "paseo-plugin-core/contracts/workspace-titles";
+import { type Adapter, invokeOperation } from "paseo-plugin-core/runtime";
 import { z } from "zod";
 import type { AgentRenamer } from "./agent-rename.js";
 import { createAgentFeed, createWorkspaceFeed, type Feed } from "./feeds.js";
@@ -18,7 +19,6 @@ import {
   readAgentTitleMeta,
   TitleRegistry,
 } from "./titles.js";
-import { SET_WORKSPACE_TITLE } from "./topic.js";
 
 interface SetTitlesInput {
   readonly workspace?: string | undefined;
@@ -617,7 +617,8 @@ export class TitleCoordinator {
     let savedTitle: string | undefined;
     if (nextWorkspace !== null) {
       try {
-        const planned = await this.#adapter.invoke(
+        const planned = await invokeOperation(
+          this.#adapter,
           paseo,
           SET_WORKSPACE_TITLE,
           {
@@ -626,9 +627,6 @@ export class TitleCoordinator {
           },
           signal,
         );
-        if (typeof planned !== "string" || !planned.trim()) {
-          throw new Error("Invalid workspace title returned by the runtime.");
-        }
         // A slow guard can outlive a project key change, a manual edit, or an archive.
         signal?.throwIfAborted();
         const [workspace, callerSnapshot] = await Promise.all([
