@@ -37,7 +37,8 @@ jobs:
           const { readFileSync } = require("node:fs");
           const { version } = JSON.parse(readFileSync("package.json", "utf8"));
           const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
-          if (!/^\d+\.\d+\.\d+$/.test(version) || process.env.GITHUB_REF_NAME !== "v" + version ||
+          const stable = /^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/;
+          if (!stable.test(version) || process.env.GITHUB_REF_NAME !== "v" + version ||
               lock.version !== version || lock.packages[""].version !== version) {
             throw new Error("The release tag, package.json and package-lock.json versions must match.");
           }
