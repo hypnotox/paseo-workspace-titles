@@ -1,13 +1,11 @@
 import { type AgentToolResult, defineAgentTool } from "@getpaseo/plugin/server";
 import {
   errorMessage,
-  planWorkspaceTopicWrite,
   predecessorOf,
   readWorkspaceTopic,
-  WORKSPACE_PREFIX_KEY,
   WORKSPACE_PREFIX_SEPARATOR,
 } from "paseo-plugin-core";
-import { writeWorkspaceTopic } from "paseo-plugin-core/workspaces";
+import type { Adapter } from "paseo-plugin-core/runtime";
 import { z } from "zod";
 import type { AgentRenamer } from "./agent-rename.js";
 import { createAgentFeed, createWorkspaceFeed, type Feed } from "./feeds.js";
@@ -20,6 +18,7 @@ import {
   readAgentTitleMeta,
   TitleRegistry,
 } from "./titles.js";
+import { SET_WORKSPACE_TITLE } from "./topic.js";
 
 interface SetTitlesInput {
   readonly workspace?: string | undefined;
@@ -71,6 +70,7 @@ interface WorkspaceSyncReport {
 export class TitleCoordinator {
   readonly #registry = new TitleRegistry();
   readonly #renameAgent: AgentRenamer;
+  readonly #adapter: Pick<Adapter, "invoke">;
   readonly #report: (error: unknown) => void;
   readonly #agentFeed: Feed;
   readonly #workspaceFeed: Feed;
@@ -104,9 +104,11 @@ export class TitleCoordinator {
   constructor(
     renameAgent: AgentRenamer,
     report: (error: unknown) => void,
+    adapter: Pick<Adapter, "invoke">,
     options?: TitleCoordinatorOptions,
   ) {
     this.#renameAgent = renameAgent;
+    this.#adapter = adapter;
     this.#report = report;
     this.#prefixCoalesceMs = options?.prefixCoalesceMs ?? DEFAULT_PREFIX_COALESCE_MS;
     this.#workspaceFeed = createWorkspaceFeed(
@@ -537,6 +539,7 @@ export class TitleCoordinator {
     input: SetTitlesInput,
     caller: SetTitlesCaller,
     paseo: PaseoApi,
+    signal?: AbortSignal,
   ): Promise<AgentToolResult> {
     const wantsWorkspace = input.workspace !== undefined;
     const wantsPrefix = input.agentPrefix !== undefined;
@@ -549,8 +552,10 @@ export class TitleCoordinator {
 
     let state: CallerState;
     try {
+      signal?.throwIfAborted();
       await this.start(paseo);
       state = await this.#refreshCaller(caller, paseo);
+      signal?.throwIfAborted();
     } catch (error) {
       return { isError: true, text: errorMessage(error) };
     }
@@ -608,25 +613,49 @@ export class TitleCoordinator {
     }
 
     const workspaceId = state.workspaceId;
-    const workspaceSnapshot = {
-      title: state.rawWorkspaceTitle,
-      metadata:
-        state.storedWorkspacePrefix !== null
-          ? { [WORKSPACE_PREFIX_KEY]: state.storedWorkspacePrefix }
-          : {},
-    };
-
-    // Validate topic via core planner before mutating agentPrefix or workspace title.
-    if (wantsWorkspace && nextWorkspace !== null) {
-      const planned = planWorkspaceTopicWrite(workspaceSnapshot, nextWorkspace);
-      if (planned === null) {
-        return {
-          isError: true,
-          text:
-            state.projectPrefix !== null
-              ? `workspace title must include a topic after removing project prefix "${state.projectPrefix} - ".`
-              : "workspace title must not be empty.",
-        };
+    // A runtime error or a veto must leave the requested agent prefix untouched too.
+    let savedTitle: string | undefined;
+    if (nextWorkspace !== null) {
+      try {
+        const planned = await this.#adapter.invoke(
+          paseo,
+          SET_WORKSPACE_TITLE,
+          {
+            topic: nextWorkspace,
+            prefix: state.projectPrefix,
+          },
+          signal,
+        );
+        if (typeof planned !== "string" || !planned.trim()) {
+          throw new Error("Invalid workspace title returned by the runtime.");
+        }
+        // A slow guard can outlive a project key change, a manual edit, or an archive.
+        signal?.throwIfAborted();
+        const [workspace, callerSnapshot] = await Promise.all([
+          paseo.workspaces.ref(workspaceId).refresh(),
+          paseo.agents.ref(caller.id).refresh(),
+        ]);
+        signal?.throwIfAborted();
+        const live = this.#registry.getWorkspace(workspaceId);
+        if (
+          this.#stopped ||
+          live?.rawTitle !== state.rawWorkspaceTitle ||
+          live.storedPrefix !== state.storedWorkspacePrefix ||
+          !workspace ||
+          !callerSnapshot?.agent ||
+          !this.#registry.matchesTitleTarget(
+            workspace,
+            callerSnapshot.agent,
+            wantsPrefix ? state.prefix : undefined,
+          )
+        ) {
+          throw new Error(
+            "The workspace or calling agent changed while planning. Check the current titles and retry.",
+          );
+        }
+        savedTitle = planned;
+      } catch (error) {
+        return { isError: true, text: errorMessage(error) };
       }
     }
 
@@ -643,23 +672,12 @@ export class TitleCoordinator {
         this.#registry.recordAgentWrite(caller.id, { prefix: nextPrefix });
         this.#settledTitle.delete(caller.id);
       }
-      if (wantsWorkspace && nextWorkspace !== null) {
+      if (savedTitle !== undefined) {
         const beforeWrite = this.#registry.getWorkspace(workspaceId);
-        const written = await writeWorkspaceTopic(
-          paseo.workspaces.ref(workspaceId),
-          workspaceSnapshot,
-          nextWorkspace,
-        );
-        if (written === null) {
-          return { isError: true, text: "workspace title must not be empty." };
-        }
+        await paseo.workspaces.ref(workspaceId).setTitle(savedTitle);
         // Only record optimistically if no live daemon echo or archive already superseded this workspace.
         if (this.#registry.getWorkspace(workspaceId) === beforeWrite) {
-          this.#registry.recordWorkspaceTitle(
-            workspaceId,
-            written.savedTitle,
-            state.storedWorkspacePrefix,
-          );
+          this.#registry.recordWorkspaceTitle(workspaceId, savedTitle, state.storedWorkspacePrefix);
         }
         for (const agent of this.#registry.activeAgentsInWorkspace(workspaceId)) {
           this.#settledTitle.delete(agent.id);
@@ -764,6 +782,7 @@ export function createSetTitlesTool(coordinator: TitleCoordinator) {
         input,
         { id: context.agent.id, workspaceId: context.agent.workspaceId },
         context.paseo,
+        context.signal,
       );
     },
   });

@@ -7,7 +7,8 @@
 - `paseo-plugin.json`: plugin manifest (`id: "hypnotox-workspace-titles"`, `requirements.paseo: ">=0.21.6"`, Git-install `build` step).
 - `index.server.ts`: daemon entry wiring hooks (`agent.create.before`, `agent.open.before`, `agent.permission.before`, and agent/workspace lifecycle hooks).
 - `server/titles.ts`: `TitleRegistry` pure state model and reconciliation planner (`workspace-titles.prefix`, `workspace-titles.ordinal`, Continuity handoff slot resolution, and clean topic extraction via `paseo-plugin-core`).
-- `server/coordinator.ts`: `TitleCoordinator` (feed lifecycle, serialized per-workspace sync loop, transitional key-change coalescing, settled-title tracking, Continuity handoff inheritance) and `set_titles` tool definition (writing topics via `paseo-plugin-core/workspaces`).
+- `server/coordinator.ts` owns the `set_titles` tool, writes approved topics to Paseo, and coordinates feed lifecycle, per-workspace sync, transitional key changes, settled titles and Continuity handoffs.
+- `server/topic.ts` owns the shared runtime operation `workspace.title.set`. Run `npm run bundle` after changing the feature or its dependencies and commit the generated `server/core.mjs`.
 - `server/feeds.ts`: agent `PagedFeed` plus `WorkspaceFeed` from `paseo-plugin-core/workspaces` with mid-paging archive invalidation.
 - `server/agent-rename.ts`: `paseo agent update` CLI adapter via `@getpaseo/plugin/server`'s `execCommand`, with `PASEO_CLI`/`PASEO_HOME` support and local-daemon env hygiene.
 - `server/guidance.ts`: compact system-prompt guidance appended on interactive tool-capable session opens.

@@ -223,6 +223,29 @@ export class TitleRegistry {
     return this.#agents.get(agentId);
   }
 
+  /** Check both snapshots without reviving an entity removed by an intervening archive hook. */
+  matchesTitleTarget(
+    workspace: PaseoWorkspace,
+    agent: PaseoAgent,
+    expectedAgentPrefix: string | null | undefined,
+  ): boolean {
+    if (!sameWorkspace(this.getWorkspace(workspace.id), toTrackedWorkspace(workspace)))
+      return false;
+    const live = this.getAgent(agent.id);
+    const fresh = toTrackedAgent(agent);
+    if (
+      fresh.archived ||
+      fresh.background ||
+      fresh.workspaceId !== workspace.id ||
+      live?.workspaceId !== workspace.id
+    )
+      return false;
+    return (
+      expectedAgentPrefix === undefined ||
+      (live.prefix === expectedAgentPrefix && fresh.prefix === expectedAgentPrefix)
+    );
+  }
+
   workspaceIds(): string[] {
     return [...this.#workspaces.keys()];
   }

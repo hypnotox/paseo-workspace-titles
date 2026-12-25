@@ -3,7 +3,9 @@
   "files": {
     "includes": [
       "index.server.ts",
+      "scripts/**",
       "server/**",
+      "!!server/core.mjs",
       "tests/**",
       "vitest.config.ts",
       "biome.json",

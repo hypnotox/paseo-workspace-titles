@@ -1,9 +1,14 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentToolContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { PREDECESSOR_KEY, WORKSPACE_PREFIX_KEY } from "paseo-plugin-core";
-import { describe, expect, it } from "vitest";
+import type { Adapter } from "paseo-plugin-core/runtime";
+import { type Hooks, ModuleHost } from "paseo-plugin-core/runtime/modules";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import contribute from "../index.server.js";
 import type { AgentRenamer } from "../server/agent-rename.js";
-import { TitleCoordinator } from "../server/coordinator.js";
+import { createSetTitlesTool, TitleCoordinator } from "../server/coordinator.js";
 import { buildGuidance } from "../server/guidance.js";
 import type {
   AgentPermissionRequest,
@@ -23,6 +28,7 @@ import {
   readAgentTitleMeta,
   TitleRegistry,
 } from "../server/titles.js";
+import titleFeature from "../server/topic.js";
 
 function makeWorkspace(overrides: Partial<PaseoWorkspace> & { id: string }): PaseoWorkspace {
   return {
@@ -440,7 +446,147 @@ describe("TitleRegistry.planWorkspaceSync", () => {
   });
 });
 
+async function titleAdapter(hooks?: Hooks): Promise<Pick<Adapter, "invoke">> {
+  const host = new ModuleHost();
+  const id = "hypnotox-workspace-titles";
+  await host.start([
+    { id, feature: titleFeature },
+    { id: "policy", feature: { hooks: { "workspace.title.set": hooks ?? {} } } },
+  ]);
+  onTestFinished(() => host.close());
+  return {
+    async invoke(_paseo, operation, input, signal = new AbortController().signal) {
+      return (await host.execute(id, operation, input, {}, signal)).value;
+    },
+  };
+}
+
 describe("TitleCoordinator", () => {
+  it.each(["project key", "workspace title", "archive", "caller move", "cancellation"])(
+    "discards a delayed plan before either write (%s)",
+    async (change) => {
+      const fake = new FakePaseo();
+      const workspace = makeWorkspace({
+        id: "wks_1",
+        title: "PBP - Existing",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      });
+      fake.putWorkspace(workspace);
+      const agent = makeAgent({
+        id: "a1",
+        title: "#1 - Existing",
+        metadata: { [ORDINAL_METADATA_KEY]: 1 },
+      });
+      fake.putAgent(agent);
+      const controller = new AbortController();
+      let receivedSignal: AbortSignal | undefined;
+      const adapter = await titleAdapter({
+        async after(_input, _value, { signal }) {
+          // Interleave with dispatch after the worker has already decided what to save.
+          await Promise.resolve();
+          receivedSignal = signal;
+          switch (change) {
+            case "project key":
+              fake.putWorkspace(
+                {
+                  ...workspace,
+                  title: "NEW - Existing",
+                  metadata: { [WORKSPACE_PREFIX_KEY]: "NEW" },
+                },
+                true,
+              );
+              break;
+            case "workspace title":
+              fake.putWorkspace({ ...workspace, title: "PBP - Human edit" });
+              break;
+            case "archive":
+              coord.onWorkspaceArchived(workspace.id);
+              break;
+            case "caller move":
+              fake.putAgent({ ...agent, workspaceId: "wks_2" });
+              break;
+            case "cancellation":
+              controller.abort(new Error("Tool cancelled"));
+          }
+        },
+      });
+      const coord = new TitleCoordinator(fake.renameAgent, () => {}, adapter);
+      onTestFinished(() => coord.stop());
+      const tool = createSetTitlesTool(coord);
+      const result = await tool.execute({ workspace: "Proposed", agentPrefix: "Editor" }, {
+        agent,
+        paseo: fake.api(),
+        signal: controller.signal,
+      } as unknown as AgentToolContext);
+      expect(result.isError).toBe(true);
+      expect(result.text).toMatch(change === "cancellation" ? /Tool cancelled/ : /changed/);
+      expect(receivedSignal).toBe(controller.signal);
+      expect(fake.metadataWrites).toEqual([]);
+      expect(fake.workspaceTitleWrites).toEqual([]);
+    },
+  );
+
+  it("leaves both titles untouched on a veto", async () => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "PBP - Existing",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+    );
+    fake.putAgent(
+      makeAgent({ id: "a1", title: "#1 - Existing", metadata: { [ORDINAL_METADATA_KEY]: 1 } }),
+    );
+    const adapter = await titleAdapter({
+      guard: () => "Project locked",
+    });
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, adapter);
+    onTestFinished(() => coord.stop());
+    const result = await coord.handleSetTitles(
+      { workspace: "Proposed", agentPrefix: "Editor" },
+      { id: "a1", workspaceId: "wks_1" },
+      fake.api(),
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("Project locked");
+    expect(fake.metadataWrites).toEqual([]);
+    expect(fake.workspaceTitleWrites).toEqual([]);
+    expect(fake.renames).toEqual([]);
+  });
+
+  it("writes the guarded transformed topic exactly once", async () => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "PBP - Existing",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+    );
+    fake.putAgent(makeAgent({ id: "a1" }));
+    const adapter = await titleAdapter({
+      transform(input) {
+        expect(input).toEqual({ topic: "Proposed", prefix: "PBP" });
+        return { topic: "Approved", prefix: "PBP" };
+      },
+      guard(input) {
+        expect(input).toEqual({ topic: "Approved", prefix: "PBP" });
+        return true;
+      },
+    });
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, adapter);
+    onTestFinished(() => coord.stop());
+    const result = await coord.handleSetTitles(
+      { workspace: "Proposed" },
+      { id: "a1", workspaceId: "wks_1" },
+      fake.api(),
+    );
+    expect(result.isError, result.text).toBeFalsy();
+    expect(fake.workspaceTitleWrites).toEqual([{ workspaceId: "wks_1", title: "PBP - Approved" }]);
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Approved");
+  });
+
   it("waits for both initial snapshots before syncing and mirrors turn-1 auto-title", async () => {
     const fake = new FakePaseo();
     let releaseAgents!: () => void;
@@ -451,7 +597,11 @@ describe("TitleCoordinator", () => {
     fake.putAgent(makeAgent({ id: "a1", workspaceId: "wks_1", title: "Raw prompt 1" }));
 
     const errors: unknown[] = [];
-    const coord = new TitleCoordinator(fake.renameAgent, (err) => errors.push(err));
+    const coord = new TitleCoordinator(
+      fake.renameAgent,
+      (err) => errors.push(err),
+      await titleAdapter(),
+    );
     const api = fake.api();
 
     const startPromise = coord.start(api);
@@ -490,7 +640,7 @@ describe("TitleCoordinator", () => {
       }),
     );
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {});
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -554,7 +704,7 @@ describe("TitleCoordinator", () => {
     fake.putAgent(makeAgent({ id: "a_wait", workspaceId: "wks_empty", title: "First prompt" }));
     fake.putAgent(makeAgent({ id: "a_solo", workspaceId: undefined, title: "Solo prompt" }));
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {});
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -600,7 +750,7 @@ describe("TitleCoordinator", () => {
       makeAgent({ id: "a2", workspaceId: "wks_1", createdAt: "2026-12-18T00:02:00.000Z" }),
     );
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {});
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -650,7 +800,7 @@ describe("TitleCoordinator", () => {
       makeAgent({ id: "a1", workspaceId: "wks_1", createdAt: "2026-12-18T00:01:00.000Z" }),
     );
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {});
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -706,7 +856,7 @@ describe("TitleCoordinator", () => {
       }),
     );
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {});
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -818,7 +968,7 @@ describe("TitleCoordinator", () => {
       releasePage2 = resolve;
     });
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {});
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
     const api = fake.api();
     const starting = coord.start(api);
     await Promise.resolve();
@@ -880,7 +1030,11 @@ describe("TitleCoordinator", () => {
     );
 
     const errors: unknown[] = [];
-    const coord = new TitleCoordinator(fake.renameAgent, (err) => errors.push(err));
+    const coord = new TitleCoordinator(
+      fake.renameAgent,
+      (err) => errors.push(err),
+      await titleAdapter(),
+    );
     const api = fake.api();
 
     // Cache-miss refresh path: active same-workspace predecessor inherits prefix + ordinal.
@@ -972,7 +1126,7 @@ describe("TitleCoordinator", () => {
       }),
     );
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {});
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter());
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -1216,6 +1370,13 @@ describe("ownToolApproval and guidance", () => {
 
 describe("contribute plugin entrypoint", () => {
   it("wires hooks for handoff inheritance, interactive open guidance, permission approval, and cleanup", async () => {
+    const home = await mkdtemp(join(tmpdir(), "paseo-titles-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("PASEO_CLI", join(home, "unused"));
+    onTestFinished(async () => {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    });
     const fake = new FakePaseo();
     fake.putWorkspace(makeWorkspace({ id: "wks_1", title: "Auth refactor" }));
     fake.putAgent(
@@ -1231,6 +1392,14 @@ describe("contribute plugin entrypoint", () => {
     const baseApi = fake.api();
     const api = {
       ...baseApi,
+      hosts: { list: async () => ({ self: { serverId: "test" } }) },
+      config: {
+        get: async () => ({
+          config: {
+            plugins: { "hypnotox-workspace-titles": { path: join(import.meta.dirname, "..") } },
+          },
+        }),
+      },
       agents: {
         ...baseApi.agents,
         ref: (agent: string | PaseoAgent) => ({
@@ -1252,12 +1421,17 @@ describe("contribute plugin entrypoint", () => {
         name: string,
         handler: (payload: unknown, ctx: { paseo: PaseoApi }) => Promise<unknown>,
       ) => {
-        hooks.set(name, handler);
+        const previous = hooks.get(name);
+        hooks.set(name, async (payload, context) => {
+          await previous?.(payload, context);
+          return handler(payload, context);
+        });
         return () => removed.push(name);
       },
     } as unknown as PluginServerContext;
 
     const dispose = contribute(server);
+    onTestFinished(dispose);
 
     // agent.create.before inherits prefix and ordinal from active predecessor.
     const createBefore = hooks.get("agent.create.before");
@@ -1312,6 +1486,14 @@ describe("contribute plugin entrypoint", () => {
     expect(inspectResult?.text).toContain('Workspace: "Auth refactor"');
     expect(inspectResult?.text).toContain('Agent prefix: "Reviewer" (custom)');
 
+    // Exercise the installed worker bundle without triggering an external agent rename.
+    const write = await openResult?.tools[0]?.execute(
+      { workspace: "Auth refactor" },
+      { agent: { id: "a1", workspaceId: "wks_1" }, paseo: api },
+    );
+    expect(write?.isError, write?.text).toBeFalsy();
+    expect(fake.workspaceTitleWrites).toEqual([{ workspaceId: "wks_1", title: "Auth refactor" }]);
+
     const bgResult = await openBefore?.(
       {
         request: {
@@ -1345,7 +1527,8 @@ describe("contribute plugin entrypoint", () => {
     );
     expect(permissionResponses).toEqual([{ requestId: "perm_1", response: { behavior: "allow" } }]);
 
-    dispose();
+    await dispose();
+    expect(removed.filter((name) => name === "agent.open.before")).toHaveLength(2);
     expect(new Set(removed)).toEqual(new Set(hooks.keys()));
   });
 });
@@ -1362,7 +1545,9 @@ describe("project-prefixed workspaces (Better Projects compatibility)", () => {
     );
     fake.putAgent(makeAgent({ id: "a1", workspaceId: "wks_1", title: "Raw prompt" }));
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 10 });
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter(), {
+      prefixCoalesceMs: 10,
+    });
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -1435,7 +1620,9 @@ describe("project-prefixed workspaces (Better Projects compatibility)", () => {
     );
     fake.putAgent(makeAgent({ id: "a1", workspaceId: "wks_new", title: "Raw prompt" }));
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 10 });
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter(), {
+      prefixCoalesceMs: 10,
+    });
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -1500,7 +1687,9 @@ describe("project-prefixed workspaces (Better Projects compatibility)", () => {
       }),
     );
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 30 });
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter(), {
+      prefixCoalesceMs: 30,
+    });
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -1573,7 +1762,9 @@ describe("project-prefixed workspaces (Better Projects compatibility)", () => {
       }),
     );
 
-    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 30 });
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, await titleAdapter(), {
+      prefixCoalesceMs: 30,
+    });
     const api = fake.api();
     await coord.start(api);
     await coord.flush();
@@ -1656,9 +1847,14 @@ describe("project-prefixed workspaces (Better Projects compatibility)", () => {
     } as unknown as PaseoApi;
 
     const errors: unknown[] = [];
-    const coord = new TitleCoordinator(fake.renameAgent, (e) => errors.push(e), {
-      prefixCoalesceMs: 10,
-    });
+    const coord = new TitleCoordinator(
+      fake.renameAgent,
+      (e) => errors.push(e),
+      await titleAdapter(),
+      {
+        prefixCoalesceMs: 10,
+      },
+    );
     await coord.start(api);
     await coord.flush();
     expect(wsListCount).toBe(1);

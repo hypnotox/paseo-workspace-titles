@@ -37,6 +37,7 @@ No UI controls and no per-harness hooks are required.
   - `agentPrefix`: sets a custom role prefix (`workspace-titles.prefix`) for the calling agent; `null` or `""` resets back to `#N`.
   - `{}` (no arguments): returns the current workspace topic (and saved prefixed title when a project prefix is active), agent title, and agent prefix.
   - Standalone (workspace-less) agents: a non-empty `agentPrefix` sets the agent title directly; `workspace` or an empty `agentPrefix` returns an error.
+  - Workspace topic changes go through the shared [Paseo plugin runtime](https://github.com/hypnotox/paseo-plugin-core). If planning fails, another plugin vetoes the topic, or the workspace changes during planning, `set_titles` returns an error before writing the topic or requested agent prefix. Inspection and prefix-only updates work independently.
   - Auto-approved for structured Paseo MCP requests, native `omp` tool questions, and legacy Claude Code, Antigravity, and Codex permission prompts.
 - **Project key prefixes:** When [paseo-better-projects](https://github.com/hypnotox/paseo-better-projects) records a workspace prefix in `paseo-better-projects.workspacePrefix` metadata, agent titles mirror `<prefix> - <topic>` without the project key, session guidance and `set_titles({})` present the clean topic, and `set_titles({ workspace })` preserves the active prefix in one `setTitle` write (stripping any redundant leading prefix).
 - **Session guidance:** Appended only on interactive, non-background sessions whose provider delivers plugin tools. Tells agents to update `workspace` only on meaningful topical or goal shifts and never for phase changes or progress prefixes.
@@ -47,7 +48,8 @@ No UI controls and no per-harness hooks are required.
 
 - **Entry point ([index.server.ts](index.server.ts)):** Hooks `agent.create.before` (Continuity handoff inheritance), `agent.open.before` (`set_titles` tool and guidance when `capabilities.tools` is enabled), `agent.permission.before` (auto-approval), and lifecycle hooks (`agent.create.after`, `agent.turn.before`, `agent.archive.after`, `workspace.create.after`, `workspace.archive.after`) to start feeds and drop archived entities promptly.
 - **Pure planning ([server/titles.ts](server/titles.ts)):** `TitleRegistry` tracks active non-background workspaces and interactive agents, parses metadata keys, resolves Continuity predecessor/successor slots, assigns stable active ordinals, and computes minimal idempotent sync plans.
-- **Feeds & coordination ([server/feeds.ts](server/feeds.ts), [server/coordinator.ts](server/coordinator.ts)):** Uses `WorkspaceFeed` and `writeWorkspaceTopic` from `paseo-plugin-core/workspaces` alongside a paged live agent feed (with mid-paging archive invalidation), waits for both snapshots before initial reconciliation, batches dual `workspace` + `agentPrefix` writes into a single rename, coalesces transitional key-change updates, serializes per-workspace sync passes, and tracks settled titles to avoid truncated-echo loops and preserve manual UI renames.
+- **Topic planning ([server/topic.ts](server/topic.ts))** runs in the shared worker. The `workspace.title.set` operation receives the proposed topic and active project prefix. It uses `planWorkspaceTopicWrite` to return the exact title for the coordinator to save.
+- **Feeds & coordination ([server/feeds.ts](server/feeds.ts), [server/coordinator.ts](server/coordinator.ts)):** Uses `WorkspaceFeed` from `paseo-plugin-core/workspaces` alongside a paged live agent feed (with mid-paging archive invalidation), waits for both snapshots before initial reconciliation, batches dual `workspace` + `agentPrefix` writes into a single rename, coalesces transitional key-change updates, serializes per-workspace sync passes, and tracks settled titles to avoid truncated-echo loops and preserve manual UI renames.
 - **Approvals ([server/permissions.ts](server/permissions.ts)):** Re-exports `compatibleToolApproval` from `paseo-plugin-core/permissions`, which `index.server.ts` applies to `set_titles` (giving explicit MCP identity precedence over legacy provider prompt shapes).
 - **Agent rename adapter ([server/agent-rename.ts](server/agent-rename.ts)):** Invokes `paseo agent update <id> --name=<title>` via Paseo's `execCommand`.
 
@@ -59,6 +61,8 @@ npm run check
 ```
 
 Requires Node.js 22.18 or newer. See [AGENTS.md](AGENTS.md) for repository layout and contributor rules.
+
+After changing the worker feature or its dependencies, run `npm run bundle` and commit the generated `server/core.mjs`. The check above verifies that the bundle is current and runs the worker in a temporary home using loopback.
 
 ## License
 

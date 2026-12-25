@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { type Adapter, createAdapter } from "paseo-plugin-core/runtime";
 import { appendSessionTools } from "paseo-plugin-core/sdk";
 import { createCliAgentRenamer } from "./server/agent-rename.js";
 import { createSetTitlesTool, TitleCoordinator } from "./server/coordinator.js";
@@ -9,8 +10,10 @@ import { readAgentTitleMeta } from "./server/titles.js";
 const report = (error: unknown) => console.error("workspace-titles:", error);
 const TOOL_NAMES = [SET_TITLES_TOOL_NAME] as const;
 
-export default function contribute(server: PluginServerContext) {
-  const coordinator = new TitleCoordinator(createCliAgentRenamer(), report);
+export default createAdapter({ id: "hypnotox-workspace-titles", report }, contribute);
+
+function contribute(server: PluginServerContext, adapter: Adapter) {
+  const coordinator = new TitleCoordinator(createCliAgentRenamer(), report, adapter);
   const setTitlesTool = createSetTitlesTool(coordinator);
 
   const startFeeds = (paseo: Parameters<TitleCoordinator["start"]>[0]) => {
