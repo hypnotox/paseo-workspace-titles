@@ -64,6 +64,12 @@ Requires Node.js 22.18 or newer. See [AGENTS.md](AGENTS.md) for repository layou
 
 After changing the worker feature or its dependencies, run `npm run bundle` and commit the generated `server/core.mjs`. The check above verifies that the bundle is current and runs the worker in a temporary home using loopback.
 
+## Releases
+
+Workspace Titles has its own version, independent of the bundled core. While the plugin is below 1.0, bump the minor version for features and the patch version for fixes. Use `npm version minor --no-git-tag-version --ignore-scripts` or the corresponding `patch` command, run `npm run check`, and commit just the package and lockfile version changes.
+
+Create an annotated `vX.Y.Z` tag on that commit with the release notes in its message. Pushing the tag publishes a [GitHub release](https://github.com/hypnotox/paseo-workspace-titles/releases) after CI passes and the tag matches both files.
+
 ## License
 
 AGPL-3.0-only, see [LICENSE](LICENSE) and [NOTICE](NOTICE).

@@ -14,3 +14,35 @@ concurrency:
 jobs:
   gate:
     uses: hypnotox/paseo-plugin-core/.github/workflows/plugin-ci.yml@3a6c692e0352e00a61857afd878c933aeafaa7f0 # v0.3.0
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify annotated tag and package versions
+        run: |
+          if [ "$(git cat-file -t "$GITHUB_REF")" != tag ] || [ "$(git rev-parse "$GITHUB_REF^{commit}")" != "$(git rev-parse HEAD)" ]; then
+            echo "Expected an annotated release tag on the checked-out commit." >&2
+            exit 1
+          fi
+          node <<'JS'
+          const { readFileSync } = require("node:fs");
+          const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+          const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
+          if (!/^\d+\.\d+\.\d+$/.test(version) || process.env.GITHUB_REF_NAME !== "v" + version ||
+              lock.version !== version || lock.packages[""].version !== version) {
+            throw new Error("The release tag, package.json and package-lock.json versions must match.");
+          }
+          JS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-from-tag
