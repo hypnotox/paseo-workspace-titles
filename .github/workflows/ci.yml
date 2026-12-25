@@ -13,4 +13,4 @@ concurrency:
 
 jobs:
   gate:
-    uses: hypnotox/paseo-plugin-core/.github/workflows/plugin-ci.yml@3a4f6f33527c717f0e4392a3d65d7e48b2295591
+    uses: hypnotox/paseo-plugin-core/.github/workflows/plugin-ci.yml@eb1dc28560121825c9c027a31e604404a457a0f4 # v0.2.0

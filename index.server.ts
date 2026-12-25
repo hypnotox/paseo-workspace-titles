@@ -32,14 +32,15 @@ export default function contribute(server: PluginServerContext) {
     if (!request.capabilities.tools) return;
 
     const { prefix } = readAgentTitleMeta(request.metadata);
-    const workspaceTitle =
+    const { workspaceTitle, projectPrefix } =
       request.workspaceId !== null
-        ? await coordinator.currentWorkspaceTitle(request.workspaceId, paseo)
-        : null;
+        ? await coordinator.currentWorkspaceState(request.workspaceId, paseo)
+        : { workspaceTitle: null, projectPrefix: null };
 
     const guidance = buildGuidance({
       hasWorkspace: request.workspaceId !== null,
       workspaceTitle,
+      projectPrefix,
       agentPrefix: prefix,
     });
 

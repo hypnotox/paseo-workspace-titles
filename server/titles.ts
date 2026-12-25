@@ -1,4 +1,9 @@
-import { predecessorOf } from "paseo-plugin-core";
+import {
+  normalizeWorkspaceText,
+  predecessorOf,
+  readWorkspaceTopic,
+  WORKSPACE_PREFIX_KEY,
+} from "paseo-plugin-core";
 import type { JsonValue, PaseoAgent, PaseoWorkspace } from "./paseo-types.js";
 
 export const PREFIX_METADATA_KEY = "workspace-titles.prefix";
@@ -11,9 +16,12 @@ export interface AgentTitleMeta {
   readonly ordinal: number | null;
 }
 
-interface TrackedWorkspace {
+export interface TrackedWorkspace {
   readonly id: string;
+  readonly rawTitle: string | null;
   readonly title: string | null;
+  readonly storedPrefix: string | null;
+  readonly projectPrefix: string | null;
   readonly background: boolean;
   readonly archiving: boolean;
 }
@@ -51,9 +59,7 @@ export interface WorkspaceSyncPlan {
 
 /** Trims and collapses internal whitespace; returns `null` when empty. */
 export function normalizeTitle(raw: string | null | undefined): string | null {
-  if (typeof raw !== "string") return null;
-  const normalized = raw.trim().replace(/\s+/g, " ");
-  return normalized.length > 0 ? normalized : null;
+  return normalizeWorkspaceText(raw);
 }
 
 /** Parses this plugin's metadata keys from an agent metadata object. */
@@ -81,9 +87,13 @@ export function formatAgentTitle(
 }
 
 function toTrackedWorkspace(ws: PaseoWorkspace): TrackedWorkspace {
+  const view = readWorkspaceTopic(ws);
   return {
     id: ws.id,
-    title: normalizeTitle(ws.title),
+    rawTitle: view.rawTitle,
+    title: view.topic,
+    storedPrefix: view.storedPrefix,
+    projectPrefix: view.activePrefix,
     background: ws.background === true || ws.internal === true,
     archiving: ws.archivingAt !== null && ws.archivingAt !== undefined,
   };
@@ -111,7 +121,10 @@ function toTrackedAgent(agent: PaseoAgent): TrackedAgent {
 function sameWorkspace(a: TrackedWorkspace | undefined, b: TrackedWorkspace): boolean {
   return (
     a !== undefined &&
+    a.rawTitle === b.rawTitle &&
     a.title === b.title &&
+    a.storedPrefix === b.storedPrefix &&
+    a.projectPrefix === b.projectPrefix &&
     a.background === b.background &&
     a.archiving === b.archiving
   );
@@ -176,6 +189,10 @@ export class TitleRegistry {
     this.#workspaces.delete(workspaceId);
   }
 
+  clearWorkspaces(): void {
+    this.#workspaces.clear();
+  }
+
   /** Updates or drops an agent; returns the affected workspace ID only if tracked state changed. */
   upsertAgent(agent: PaseoAgent): string | null {
     const previous = this.#agents.get(agent.id);
@@ -235,20 +252,26 @@ export class TitleRegistry {
     });
   }
 
-  /** Optimistically reflects a completed workspace title write. */
-  recordWorkspaceTitle(workspaceId: string, title: string | null): void {
+  /** Optimistically reflects a completed workspace title write for an already-tracked workspace. */
+  recordWorkspaceTitle(
+    workspaceId: string,
+    savedTitle: string | null,
+    storedPrefix?: string | null,
+  ): void {
     const current = this.#workspaces.get(workspaceId);
-    const normalized = normalizeTitle(title);
-    if (!current) {
-      this.#workspaces.set(workspaceId, {
-        id: workspaceId,
-        title: normalized,
-        background: false,
-        archiving: false,
-      });
-      return;
-    }
-    this.#workspaces.set(workspaceId, { ...current, title: normalized });
+    if (!current) return;
+    const effectiveStored = storedPrefix !== undefined ? storedPrefix : current.storedPrefix;
+    const view = readWorkspaceTopic({
+      title: savedTitle,
+      metadata: effectiveStored !== null ? { [WORKSPACE_PREFIX_KEY]: effectiveStored } : {},
+    });
+    this.#workspaces.set(workspaceId, {
+      ...current,
+      rawTitle: view.rawTitle,
+      title: view.topic,
+      storedPrefix: view.storedPrefix,
+      projectPrefix: view.activePrefix,
+    });
   }
 
   /**

@@ -6,6 +6,7 @@ export const SET_TITLES_TOOL_DESCRIPTION =
 export interface GuidanceInput {
   readonly hasWorkspace: boolean;
   readonly workspaceTitle: string | null;
+  readonly projectPrefix?: string | null | undefined;
   readonly agentPrefix: string | null;
 }
 
@@ -24,7 +25,7 @@ export function buildGuidance(input: GuidanceInput): string {
   }
 
   const lines = [
-    `Paseo titles: \`${SET_TITLES_TOOL_NAME}\` updates the workspace topic (\`workspace\`) and your optional agent prefix (\`agentPrefix\`). Paseo titles new workspaces automatically on the first prompt, and active agents in a workspace mirror \`<prefix> - <workspace>\` (default \`#1\`, \`#2\`, ...), so changing \`workspace\` updates all of them.`,
+    `Paseo titles: \`${SET_TITLES_TOOL_NAME}\` updates the workspace topic (\`workspace\`) and your optional agent prefix (\`agentPrefix\`). Paseo titles new workspaces automatically on the first prompt, and active agents in a workspace mirror \`<agentPrefix> - <workspace>\` (default \`#1\`, \`#2\`, ...), so changing \`workspace\` updates all of them.`,
     "- Update `workspace` only when the topic or goal meaningfully shifts after initial titling: a question turns into implementation, a finished task moves to an unrelated follow-up, or a brainstorm settles into a concrete goal.",
     "- Do not update `workspace` for phase changes within the same task (planning, coding, debugging, testing, committing) or progress prefixes (`WIP`, `Done`). Expect 0–2 calls in a typical session.",
     "- Keep `workspace` concise (about 3–7 words).",
@@ -32,9 +33,18 @@ export function buildGuidance(input: GuidanceInput): string {
     `- Call \`${SET_TITLES_TOOL_NAME}\` with no arguments to check the current titles.`,
   ];
 
+  const projectPrefix = input.projectPrefix ?? null;
   const openState: string[] = [];
   if (input.workspaceTitle !== null) {
-    openState.push(`workspace title "${input.workspaceTitle}"`);
+    openState.push(
+      projectPrefix !== null
+        ? `workspace title "${input.workspaceTitle}" (project prefix "${projectPrefix} - " is added automatically in Paseo; pass only the topic to \`workspace\`)`
+        : `workspace title "${input.workspaceTitle}"`,
+    );
+  } else if (projectPrefix !== null) {
+    openState.push(
+      `workspace is untitled (project prefix "${projectPrefix} - " is added automatically in Paseo once titled; pass only the topic to \`workspace\`)`,
+    );
   }
   if (input.agentPrefix !== null) {
     openState.push(`agent prefix "${input.agentPrefix}"`);

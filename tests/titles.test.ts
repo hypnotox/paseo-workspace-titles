@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { PREDECESSOR_KEY } from "paseo-plugin-core";
+import { PREDECESSOR_KEY, WORKSPACE_PREFIX_KEY } from "paseo-plugin-core";
 import { describe, expect, it } from "vitest";
 import contribute from "../index.server.js";
 import type { AgentRenamer } from "../server/agent-rename.js";
@@ -1310,7 +1310,7 @@ describe("contribute plugin entrypoint", () => {
     );
     expect(inspectResult?.isError).toBeFalsy();
     expect(inspectResult?.text).toContain('Workspace: "Auth refactor"');
-    expect(inspectResult?.text).toContain('Prefix: "Reviewer" (custom)');
+    expect(inspectResult?.text).toContain('Agent prefix: "Reviewer" (custom)');
 
     const bgResult = await openBefore?.(
       {
@@ -1347,5 +1347,346 @@ describe("contribute plugin entrypoint", () => {
 
     dispose();
     expect(new Set(removed)).toEqual(new Set(hooks.keys()));
+  });
+});
+
+describe("project-prefixed workspaces (Better Projects compatibility)", () => {
+  it("strips active project prefixes from agent titles, guidance, and set_titles inspection while writing prefixed titles in one shot", async () => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "PBP - Explore auth",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+    );
+    fake.putAgent(makeAgent({ id: "a1", workspaceId: "wks_1", title: "Raw prompt" }));
+
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 10 });
+    const api = fake.api();
+    await coord.start(api);
+    await coord.flush();
+
+    // Option C: agent title carries the clean topic without the project key.
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Explore auth");
+
+    // Inspection shows clean topic, saved prefixed display, and unambiguous Agent prefix label.
+    const inspect = await coord.handleSetTitles({}, { id: "a1", workspaceId: "wks_1" }, api);
+    expect(inspect.isError).toBeFalsy();
+    expect(inspect.text).toContain('Workspace: "Explore auth" (displayed as "PBP - Explore auth")');
+    expect(inspect.text).toContain('Agent: "#1 - Explore auth"');
+    expect(inspect.text).toContain("Agent prefix: #1 (default)");
+
+    // Passing plain topic writes "PBP - Implement OAuth" directly in one setTitle call.
+    const writePlain = await coord.handleSetTitles(
+      { workspace: "Implement OAuth" },
+      { id: "a1", workspaceId: "wks_1" },
+      api,
+    );
+    expect(writePlain.isError).toBeFalsy();
+    expect(fake.workspaces.get("wks_1")?.title).toBe("PBP - Implement OAuth");
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Implement OAuth");
+    expect(writePlain.text).toContain(
+      'Workspace: "Implement OAuth" (saved as "PBP - Implement OAuth")',
+    );
+
+    // Passing a redundant leading project prefix strips it once without doubling.
+    const writeDup = await coord.handleSetTitles(
+      { workspace: "PBP - Fix tokens" },
+      { id: "a1", workspaceId: "wks_1" },
+      api,
+    );
+    expect(writeDup.isError).toBeFalsy();
+    expect(fake.workspaces.get("wks_1")?.title).toBe("PBP - Fix tokens");
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Fix tokens");
+
+    // Passing bare separator rejects BEFORE mutating agentPrefix.
+    const metaWritesBefore = fake.metadataWrites.length;
+    const writeBare = await coord.handleSetTitles(
+      { workspace: "PBP - ", agentPrefix: "Reviewer" },
+      { id: "a1", workspaceId: "wks_1" },
+      api,
+    );
+    expect(writeBare.isError).toBe(true);
+    expect(fake.metadataWrites.length).toBe(metaWritesBefore);
+    expect(fake.workspaces.get("wks_1")?.title).toBe("PBP - Fix tokens");
+
+    // Agent-prefix-only response also reports clean topic + saved prefixed form consistently.
+    const prefixOnly = await coord.handleSetTitles(
+      { agentPrefix: "Reviewer" },
+      { id: "a1", workspaceId: "wks_1" },
+      api,
+    );
+    expect(prefixOnly.isError).toBeFalsy();
+    expect(fake.agents.get("a1")?.title).toBe("Reviewer - Fix tokens");
+    expect(prefixOnly.text).toContain('Workspace: "Fix tokens" (saved as "PBP - Fix tokens")');
+
+    coord.stop();
+  });
+
+  it("writes prefixed title on first set_titles for an untitled tagged workspace and falls back cleanly after uninstall", async () => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_new",
+        title: null,
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+    );
+    fake.putAgent(makeAgent({ id: "a1", workspaceId: "wks_new", title: "Raw prompt" }));
+
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 10 });
+    const api = fake.api();
+    await coord.start(api);
+    await coord.flush();
+
+    const inspectUntitled = await coord.handleSetTitles(
+      {},
+      { id: "a1", workspaceId: "wks_new" },
+      api,
+    );
+    expect(inspectUntitled.text).toContain('project prefix "PBP - "');
+
+    const firstWrite = await coord.handleSetTitles(
+      { workspace: "Kickoff" },
+      { id: "a1", workspaceId: "wks_new" },
+      api,
+    );
+    expect(firstWrite.isError).toBeFalsy();
+    expect(fake.workspaces.get("wks_new")?.title).toBe("PBP - Kickoff");
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Kickoff");
+
+    // Simulate Better Projects uninstalled and user manually removing "PBP - " in Paseo UI.
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_new",
+        title: "Plain title",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await coord.flush();
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Plain title");
+
+    // Subsequent set_titles no longer re-applies the stale prefix.
+    const nextWrite = await coord.handleSetTitles(
+      { workspace: "Next topic" },
+      { id: "a1", workspaceId: "wks_new" },
+      api,
+    );
+    expect(nextWrite.isError).toBeFalsy();
+    expect(fake.workspaces.get("wks_new")?.title).toBe("Next topic");
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Next topic");
+
+    coord.stop();
+  });
+
+  it("coalesces non-atomic setTitle + setMetadata key changes without bouncing agent titles", async () => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "PBP - Design",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+    );
+    fake.putAgent(
+      makeAgent({
+        id: "a1",
+        workspaceId: "wks_1",
+        title: "#1 - Design",
+        metadata: { [ORDINAL_METADATA_KEY]: 1 },
+      }),
+    );
+
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 30 });
+    const api = fake.api();
+    await coord.start(api);
+    await coord.flush();
+    const renamesBefore = fake.renames.length;
+
+    // Better Projects changes key PBP -> BP: setTitle arrives first, then setMetadata 10ms later.
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "BP - Design",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "BP - Design",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "BP" },
+      }),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await coord.flush();
+
+    expect(fake.renames.length).toBe(renamesBefore);
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Design");
+    coord.stop();
+  });
+
+  it("renders session-open guidance with clean topic and automatic project prefix note only when active", () => {
+    const titledPrefixed = buildGuidance({
+      hasWorkspace: true,
+      workspaceTitle: "Auth refactor",
+      projectPrefix: "PBP",
+      agentPrefix: "Reviewer",
+    });
+    expect(titledPrefixed).toContain('workspace title "Auth refactor"');
+    expect(titledPrefixed).toContain('project prefix "PBP - "');
+    expect(titledPrefixed).toContain("pass only the topic");
+
+    const untitledPrefixed = buildGuidance({
+      hasWorkspace: true,
+      workspaceTitle: null,
+      projectPrefix: "PBP",
+      agentPrefix: null,
+    });
+    expect(untitledPrefixed).toContain('workspace is untitled (project prefix "PBP - "');
+    expect(untitledPrefixed).toContain("pass only the topic");
+
+    const unprefixed = buildGuidance({
+      hasWorkspace: true,
+      workspaceTitle: "Auth refactor",
+      projectPrefix: null,
+      agentPrefix: null,
+    });
+    expect(unprefixed).not.toContain("project prefix");
+  });
+
+  it("coalesces first-time key assignment (null -> KEY) and blocks agent churn from flushing mid-coalesce", async () => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(makeWorkspace({ id: "wks_1", title: "Design", metadata: {} }));
+    fake.putAgent(
+      makeAgent({
+        id: "a1",
+        workspaceId: "wks_1",
+        title: "#1 - Design",
+        metadata: { [ORDINAL_METADATA_KEY]: 1 },
+      }),
+    );
+
+    const coord = new TitleCoordinator(fake.renameAgent, () => {}, { prefixCoalesceMs: 30 });
+    const api = fake.api();
+    await coord.start(api);
+    await coord.flush();
+    const renamesBefore = fake.renames.length;
+
+    // Better Projects applies key PBP for the first time: setTitle arrives before setMetadata.
+    fake.putWorkspace(makeWorkspace({ id: "wks_1", title: "PBP - Design", metadata: {} }), true);
+    // An unrelated agent activity update arrives mid-coalesce; it must not flush "#1 - PBP - Design".
+    fake.putAgent(
+      makeAgent({
+        id: "a1",
+        workspaceId: "wks_1",
+        title: "#1 - Design",
+        lastUserMessageAt: "2026-12-25T17:50:00.000Z",
+        metadata: { [ORDINAL_METADATA_KEY]: 1 },
+      }),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    fake.putWorkspace(
+      makeWorkspace({
+        id: "wks_1",
+        title: "PBP - Design",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await coord.flush();
+
+    expect(fake.renames.length).toBe(renamesBefore);
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Design");
+    coord.stop();
+  });
+
+  it("recovers WorkspaceFeed after stream error and drops removed workspaces on reconnect reset", async () => {
+    const fake = new FakePaseo();
+    fake.putWorkspace(makeWorkspace({ id: "wks_old", title: "Old" }));
+    fake.putAgent(makeAgent({ id: "a1", workspaceId: "wks_new", title: "Raw prompt" }));
+
+    let wsObserver:
+      | {
+          snapshot: (page: {
+            entries: PaseoWorkspace[];
+            pageInfo: { hasMore: boolean; nextCursor: string | null };
+          }) => void;
+          update: (message: { type: "workspace_update"; payload: PaseoWorkspaceUpdate }) => void;
+          error: (error: unknown) => void;
+        }
+      | undefined;
+    let wsListCount = 0;
+    const baseApi = fake.api();
+    const api = {
+      ...baseApi,
+      workspaces: {
+        ...baseApi.workspaces,
+        list: async (options?: { subscribe?: Record<string, never> }) => {
+          const page = {
+            entries: [...fake.workspaces.values()],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+          if (!options?.subscribe) return page;
+          wsListCount++;
+          return {
+            ...page,
+            subscriptionId: `sub_w_${wsListCount}`,
+            subscription: {
+              subscribe: (obs: NonNullable<typeof wsObserver>) => {
+                wsObserver = obs;
+                obs.snapshot(page);
+                return () => {
+                  wsObserver = undefined;
+                };
+              },
+              release: async () => {},
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    const errors: unknown[] = [];
+    const coord = new TitleCoordinator(fake.renameAgent, (e) => errors.push(e), {
+      prefixCoalesceMs: 10,
+    });
+    await coord.start(api);
+    await coord.flush();
+    expect(wsListCount).toBe(1);
+
+    // Fatal stream error marks workspace feed disconnected so next start() recovers cleanly.
+    wsObserver?.error(new Error("workspace stream dropped"));
+    expect(errors).toHaveLength(1);
+
+    // Meanwhile wks_old was removed and wks_new appeared with a project prefix.
+    fake.workspaces.delete("wks_old");
+    fake.workspaces.set(
+      "wks_new",
+      makeWorkspace({
+        id: "wks_new",
+        title: "PBP - Recovered",
+        metadata: { [WORKSPACE_PREFIX_KEY]: "PBP" },
+      }),
+    );
+
+    await coord.start(api);
+    await coord.flush();
+    expect(wsListCount).toBe(2);
+    expect(fake.agents.get("a1")?.title).toBe("#1 - Recovered");
+    // Removed workspace was cleared on reset (refresh returns null, not stale cached "Old").
+    expect(await coord.currentWorkspaceState("wks_old", api)).toEqual({
+      workspaceTitle: null,
+      projectPrefix: null,
+    });
+    coord.stop();
   });
 });

@@ -1,5 +1,13 @@
 import { type AgentToolResult, defineAgentTool } from "@getpaseo/plugin/server";
-import { errorMessage, predecessorOf } from "paseo-plugin-core";
+import {
+  errorMessage,
+  planWorkspaceTopicWrite,
+  predecessorOf,
+  readWorkspaceTopic,
+  WORKSPACE_PREFIX_KEY,
+  WORKSPACE_PREFIX_SEPARATOR,
+} from "paseo-plugin-core";
+import { writeWorkspaceTopic } from "paseo-plugin-core/workspaces";
 import { z } from "zod";
 import type { AgentRenamer } from "./agent-rename.js";
 import { createAgentFeed, createWorkspaceFeed, type Feed } from "./feeds.js";
@@ -34,7 +42,22 @@ interface CallerState {
   readonly ordinal: number | null;
   readonly workspaceId: string | null;
   readonly workspaceTitle: string | null;
+  readonly rawWorkspaceTitle: string | null;
+  readonly storedWorkspacePrefix: string | null;
+  readonly projectPrefix: string | null;
 }
+
+export interface WorkspaceGuidanceState {
+  readonly workspaceTitle: string | null;
+  readonly projectPrefix: string | null;
+}
+
+export interface TitleCoordinatorOptions {
+  /** Coalesce window for transitional prefix mismatches during non-atomic key changes (default 150ms). */
+  readonly prefixCoalesceMs?: number;
+}
+
+const DEFAULT_PREFIX_COALESCE_MS = 150;
 
 interface WorkspaceSyncReport {
   readonly renamedAgentIds: string[];
@@ -66,24 +89,64 @@ export class TitleCoordinator {
    * was still active, so they participate independently in workspace sync.
    */
   readonly #reopenedPredecessors = new Set<string>();
+  readonly #coalesceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #prefixCoalesceMs: number;
   #paseo: PaseoApi | undefined;
   #starting: Promise<void> | undefined;
-  #ready = false;
+  #workspaceFeedReady = false;
+  #agentFeedReady = false;
   #stopped = false;
 
-  constructor(renameAgent: AgentRenamer, report: (error: unknown) => void) {
+  get #ready(): boolean {
+    return this.#workspaceFeedReady && this.#agentFeedReady;
+  }
+
+  constructor(
+    renameAgent: AgentRenamer,
+    report: (error: unknown) => void,
+    options?: TitleCoordinatorOptions,
+  ) {
     this.#renameAgent = renameAgent;
     this.#report = report;
-    this.#workspaceFeed = createWorkspaceFeed((update) => {
-      if (update.kind === "remove") {
-        this.#registry.removeWorkspace(update.id);
-        return;
-      }
-      const affected = this.#registry.upsertWorkspace(update.workspace);
-      if (this.#ready && affected !== null) {
-        this.#queueOrSync(affected);
-      }
-    });
+    this.#prefixCoalesceMs = options?.prefixCoalesceMs ?? DEFAULT_PREFIX_COALESCE_MS;
+    this.#workspaceFeed = createWorkspaceFeed(
+      (update) => {
+        if (update.kind === "remove") {
+          this.#clearCoalesce(update.id);
+          this.#registry.removeWorkspace(update.id);
+          return;
+        }
+        const previousRawTitle = this.#registry.getWorkspace(update.workspace.id)?.rawTitle ?? null;
+        const affected = this.#registry.upsertWorkspace(update.workspace);
+        if (!this.#registry.getWorkspace(update.workspace.id)) {
+          this.#clearCoalesce(update.workspace.id);
+        }
+        if (this.#ready && affected !== null) {
+          this.#onWorkspaceChanged(affected, previousRawTitle);
+        }
+      },
+      {
+        reset: () => {
+          this.#workspaceFeedReady = false;
+          for (const timer of this.#coalesceTimers.values()) clearTimeout(timer);
+          this.#coalesceTimers.clear();
+          this.#registry.clearWorkspaces();
+        },
+        publish: () => {
+          this.#workspaceFeedReady = true;
+          if (this.#ready && !this.#stopped) {
+            for (const workspaceId of this.#registry.workspaceIds()) {
+              this.#queueOrSync(workspaceId);
+            }
+          }
+        },
+        disconnect: (error) => {
+          this.#workspaceFeedReady = false;
+          this.#report(error);
+        },
+        report,
+      },
+    );
     this.#agentFeed = createAgentFeed((update) => {
       if (update.kind === "remove") {
         this.#dropAgent(update.agentId, false);
@@ -109,12 +172,22 @@ export class TitleCoordinator {
     this.#paseo = paseo;
     if (this.#ready) return Promise.resolve();
     if (this.#starting !== undefined) return this.#starting;
-    const starting = Promise.all([this.#workspaceFeed.start(paseo), this.#agentFeed.start(paseo)])
+    const tasks: Array<Promise<void>> = [];
+    if (!this.#workspaceFeedReady) {
+      tasks.push(this.#workspaceFeed.start(paseo));
+    }
+    if (!this.#agentFeedReady) {
+      tasks.push(
+        this.#agentFeed.start(paseo).then(() => {
+          if (!this.#stopped) this.#agentFeedReady = true;
+        }),
+      );
+    }
+    const starting = Promise.all(tasks)
       .then(() => {
-        if (this.#stopped) return;
-        this.#ready = true;
+        if (this.#stopped || !this.#ready) return;
         for (const workspaceId of this.#registry.workspaceIds()) {
-          this.#scheduleSync(workspaceId);
+          this.#queueOrSync(workspaceId);
         }
       })
       .finally(() => {
@@ -126,13 +199,16 @@ export class TitleCoordinator {
 
   stop(): void {
     this.#stopped = true;
-    this.#ready = false;
+    this.#workspaceFeedReady = false;
+    this.#agentFeedReady = false;
     this.#paseo = undefined;
     this.#dirty.clear();
     this.#suppressed.clear();
     this.#deferredSync.clear();
     this.#settledTitle.clear();
     this.#reopenedPredecessors.clear();
+    for (const timer of this.#coalesceTimers.values()) clearTimeout(timer);
+    this.#coalesceTimers.clear();
     this.#agentFeed.stop();
     this.#workspaceFeed.stop();
   }
@@ -142,6 +218,7 @@ export class TitleCoordinator {
   }
 
   onWorkspaceArchived(workspaceId: string): void {
+    this.#clearCoalesce(workspaceId);
     this.#workspaceFeed.invalidate(workspaceId);
     this.#registry.removeWorkspace(workspaceId);
   }
@@ -181,18 +258,24 @@ export class TitleCoordinator {
     return { ...metadata, ...patch };
   }
 
-  /** Resolves the current workspace title for session-open guidance, refreshing if needed. */
-  async currentWorkspaceTitle(workspaceId: string, paseo: PaseoApi): Promise<string | null> {
+  /** Resolves the current workspace topic and active project prefix for session-open guidance. */
+  async currentWorkspaceState(
+    workspaceId: string,
+    paseo: PaseoApi,
+  ): Promise<WorkspaceGuidanceState> {
     const cached = this.#registry.getWorkspace(workspaceId);
-    if (cached !== undefined) return cached.title;
+    if (cached !== undefined) {
+      return { workspaceTitle: cached.title, projectPrefix: cached.projectPrefix };
+    }
     try {
       const ws = await paseo.workspaces.ref(workspaceId).refresh();
-      if (!ws) return null;
+      if (!ws) return { workspaceTitle: null, projectPrefix: null };
       this.#registry.upsertWorkspace(ws);
-      return normalizeTitle(ws.title);
+      const view = readWorkspaceTopic(ws);
+      return { workspaceTitle: view.topic, projectPrefix: view.activePrefix };
     } catch (error) {
       this.#report(error);
-      return null;
+      return { workspaceTitle: null, projectPrefix: null };
     }
   }
 
@@ -213,7 +296,52 @@ export class TitleCoordinator {
     }
   }
 
+  #clearCoalesce(workspaceId: string): void {
+    const timer = this.#coalesceTimers.get(workspaceId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#coalesceTimers.delete(workspaceId);
+    }
+  }
+
+  #onWorkspaceChanged(workspaceId: string, previousRawTitle: string | null): void {
+    if ((this.#suppressed.get(workspaceId) ?? 0) > 0) {
+      this.#deferredSync.add(workspaceId);
+      return;
+    }
+    const ws = this.#registry.getWorkspace(workspaceId);
+    // When Better Projects applies or changes a project key, setTitle arrives slightly before setMetadata.
+    // Coalesce both transitions (OLD -> NEW where storedPrefix doesn't match rawTitle, and null -> KEY
+    // where rawTitle grew a leading "<KEY> - " ahead of previousRawTitle) so agents never bounce.
+    const isKeyChangeGap =
+      ws !== undefined &&
+      ws.rawTitle !== null &&
+      ws.storedPrefix !== null &&
+      ws.projectPrefix === null;
+    const isFirstKeyGap =
+      ws !== undefined &&
+      ws.rawTitle !== null &&
+      ws.storedPrefix === null &&
+      previousRawTitle !== null &&
+      ws.rawTitle.length > previousRawTitle.length + WORKSPACE_PREFIX_SEPARATOR.length &&
+      ws.rawTitle.endsWith(`${WORKSPACE_PREFIX_SEPARATOR}${previousRawTitle}`);
+    if ((isKeyChangeGap || isFirstKeyGap) && this.#prefixCoalesceMs > 0) {
+      this.#clearCoalesce(workspaceId);
+      const timer = setTimeout(() => {
+        this.#coalesceTimers.delete(workspaceId);
+        if (this.#ready && !this.#stopped) {
+          this.#queueOrSync(workspaceId);
+        }
+      }, this.#prefixCoalesceMs);
+      this.#coalesceTimers.set(workspaceId, timer);
+      return;
+    }
+    this.#clearCoalesce(workspaceId);
+    this.#queueOrSync(workspaceId);
+  }
+
   #queueOrSync(workspaceId: string): void {
+    if (this.#coalesceTimers.has(workspaceId)) return;
     if ((this.#suppressed.get(workspaceId) ?? 0) > 0) {
       this.#deferredSync.add(workspaceId);
       return;
@@ -304,7 +432,7 @@ export class TitleCoordinator {
       do {
         this.#dirty.delete(workspaceId);
         const paseo = this.#paseo;
-        if (!paseo || this.#stopped) break;
+        if (!paseo || this.#stopped || this.#coalesceTimers.has(workspaceId)) break;
 
         const { actions, converged } = this.#registry.planWorkspaceSync(
           workspaceId,
@@ -370,13 +498,24 @@ export class TitleCoordinator {
       workspaceId = agentSnap.agent.workspaceId ?? workspaceId;
     }
     let workspaceTitle: string | null = null;
+    let rawWorkspaceTitle: string | null = null;
+    let storedWorkspacePrefix: string | null = null;
+    let projectPrefix: string | null = null;
     if (workspaceId !== null) {
       const wsSnap = await paseo.workspaces.ref(workspaceId).refresh();
       if (wsSnap) {
         this.#registry.upsertWorkspace(wsSnap);
-        workspaceTitle = normalizeTitle(wsSnap.title);
+        const view = readWorkspaceTopic(wsSnap);
+        workspaceTitle = view.topic;
+        rawWorkspaceTitle = view.rawTitle;
+        storedWorkspacePrefix = view.storedPrefix;
+        projectPrefix = view.activePrefix;
       } else {
-        workspaceTitle = this.#registry.getWorkspace(workspaceId)?.title ?? null;
+        const cached = this.#registry.getWorkspace(workspaceId);
+        workspaceTitle = cached?.title ?? null;
+        rawWorkspaceTitle = cached?.rawTitle ?? null;
+        storedWorkspacePrefix = cached?.storedPrefix ?? null;
+        projectPrefix = cached?.projectPrefix ?? null;
       }
     }
     const trackedAgent = this.#registry.getAgent(caller.id);
@@ -387,6 +526,9 @@ export class TitleCoordinator {
       ordinal: trackedAgent?.ordinal ?? meta?.ordinal ?? null,
       workspaceId,
       workspaceTitle,
+      rawWorkspaceTitle,
+      storedWorkspacePrefix,
+      projectPrefix,
     };
   }
 
@@ -426,11 +568,19 @@ export class TitleCoordinator {
           : state.ordinal !== null
             ? `#${state.ordinal} (default)`
             : "(default #N, unassigned)";
+      const workspaceLine =
+        state.workspaceTitle !== null
+          ? state.projectPrefix !== null && state.rawWorkspaceTitle !== null
+            ? `Workspace: "${state.workspaceTitle}" (displayed as "${state.rawWorkspaceTitle}")`
+            : `Workspace: "${state.workspaceTitle}"`
+          : state.projectPrefix !== null
+            ? `Workspace: (untitled) (project prefix "${state.projectPrefix} - " applies once titled)`
+            : "Workspace: (untitled)";
       return {
         text: [
-          `Workspace: ${state.workspaceTitle !== null ? `"${state.workspaceTitle}"` : "(untitled)"}`,
+          workspaceLine,
           `Agent: "${state.agentTitle ?? "(untitled)"}"`,
-          `Prefix: ${prefixDesc}`,
+          `Agent prefix: ${prefixDesc}`,
         ].join("\n"),
       };
     }
@@ -458,11 +608,33 @@ export class TitleCoordinator {
     }
 
     const workspaceId = state.workspaceId;
+    const workspaceSnapshot = {
+      title: state.rawWorkspaceTitle,
+      metadata:
+        state.storedWorkspacePrefix !== null
+          ? { [WORKSPACE_PREFIX_KEY]: state.storedWorkspacePrefix }
+          : {},
+    };
+
+    // Validate topic via core planner before mutating agentPrefix or workspace title.
+    if (wantsWorkspace && nextWorkspace !== null) {
+      const planned = planWorkspaceTopicWrite(workspaceSnapshot, nextWorkspace);
+      if (planned === null) {
+        return {
+          isError: true,
+          text:
+            state.projectPrefix !== null
+              ? `workspace title must include a topic after removing project prefix "${state.projectPrefix} - ".`
+              : "workspace title must not be empty.",
+        };
+      }
+    }
 
     // Batch metadata + workspace title writes before running one workspace sync, so
     // passing both `workspace` and `agentPrefix` never triggers an intermediate rename.
     let wrotePrefix = false;
     let failed = false;
+    if (wantsWorkspace) this.#clearCoalesce(workspaceId);
     this.#beginSuppress(workspaceId);
     try {
       if (wantsPrefix) {
@@ -472,8 +644,23 @@ export class TitleCoordinator {
         this.#settledTitle.delete(caller.id);
       }
       if (wantsWorkspace && nextWorkspace !== null) {
-        await paseo.workspaces.ref(workspaceId).setTitle(nextWorkspace);
-        this.#registry.recordWorkspaceTitle(workspaceId, nextWorkspace);
+        const beforeWrite = this.#registry.getWorkspace(workspaceId);
+        const written = await writeWorkspaceTopic(
+          paseo.workspaces.ref(workspaceId),
+          workspaceSnapshot,
+          nextWorkspace,
+        );
+        if (written === null) {
+          return { isError: true, text: "workspace title must not be empty." };
+        }
+        // Only record optimistically if no live daemon echo or archive already superseded this workspace.
+        if (this.#registry.getWorkspace(workspaceId) === beforeWrite) {
+          this.#registry.recordWorkspaceTitle(
+            workspaceId,
+            written.savedTitle,
+            state.storedWorkspacePrefix,
+          );
+        }
         for (const agent of this.#registry.activeAgentsInWorkspace(workspaceId)) {
           this.#settledTitle.delete(agent.id);
         }
@@ -498,7 +685,8 @@ export class TitleCoordinator {
       this.#endSuppress(workspaceId, failed);
     }
 
-    const workspaceTitle = this.#registry.getWorkspace(workspaceId)?.title ?? null;
+    const trackedWorkspace = this.#registry.getWorkspace(workspaceId);
+    const workspaceTitle = trackedWorkspace?.title ?? null;
     if (workspaceTitle === null) {
       const prefixMsg =
         nextPrefix !== null
@@ -513,14 +701,25 @@ export class TitleCoordinator {
     const updatedSelf = this.#registry.getAgent(caller.id);
     const selfError = report.errors.find((entry) => entry.agentId === caller.id);
     if (selfError) {
+      const savedPrefixNote = wrotePrefix
+        ? nextPrefix !== null
+          ? ` Saved agentPrefix "${nextPrefix}",`
+          : " Cleared agentPrefix back to default #N,"
+        : "";
       return {
         isError: true,
-        text: `Workspace is "${workspaceTitle}", but renaming this agent failed: ${selfError.message}`,
+        text: `Workspace is "${workspaceTitle}".${savedPrefixNote} Renaming this agent failed: ${selfError.message}`,
       };
     }
 
+    const workspaceLine =
+      trackedWorkspace !== undefined &&
+      trackedWorkspace.projectPrefix !== null &&
+      trackedWorkspace.rawTitle !== null
+        ? `Workspace: "${workspaceTitle}" (saved as "${trackedWorkspace.rawTitle}")`
+        : `Workspace: "${workspaceTitle}"`;
     const lines = [
-      `Workspace: "${workspaceTitle}"`,
+      workspaceLine,
       `Agent: "${updatedSelf?.title ?? state.agentTitle ?? "(untitled)"}"`,
     ];
     const otherRenamed = report.renamedAgentIds.filter((id) => id !== caller.id).length;
@@ -542,7 +741,9 @@ const setTitlesSchema = z.object({
   workspace: z
     .string()
     .optional()
-    .describe("New concise workspace topic title (about 3–7 words). Omit to leave unchanged."),
+    .describe(
+      "New concise workspace topic title (about 3–7 words, topic only without any project prefix). Omit to leave unchanged.",
+    ),
   agentPrefix: z
     .string()
     .nullable()

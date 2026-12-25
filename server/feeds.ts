@@ -1,8 +1,8 @@
+import { WorkspaceFeed, type WorkspaceFeedOptions } from "paseo-plugin-core/workspaces";
 import type {
   PaseoAgent,
   PaseoAgentUpdate,
   PaseoApi,
-  PaseoWorkspace,
   PaseoWorkspaceUpdate,
 } from "./paseo-types.js";
 
@@ -25,8 +25,8 @@ interface PagedFeedAdapter<Item, Update> {
 }
 
 /**
- * Shared live-update-supersedes-snapshot paged subscription lifecycle used for
- * both Paseo's agent list and workspace list.
+ * Live-update-supersedes-snapshot paged subscription lifecycle used for Paseo's
+ * active agent list (excluding background agents).
  */
 class PagedFeed<Item, Update> {
   readonly #adapter: PagedFeedAdapter<Item, Update>;
@@ -128,30 +128,6 @@ const agentFeedAdapter: PagedFeedAdapter<PaseoAgent, PaseoAgentUpdate> = {
   },
 };
 
-const workspaceFeedAdapter: PagedFeedAdapter<PaseoWorkspace, PaseoWorkspaceUpdate> = {
-  subscribe: (paseo, onUpdate) => paseo.workspaces.subscribe(onUpdate),
-  updateId: (update) => (update.kind === "remove" ? update.id : update.workspace.id),
-  itemId: (workspace) => workspace.id,
-  toUpsert: (workspace) => ({ kind: "upsert", workspace }),
-  listFirst: async (paseo) => {
-    const page = await paseo.workspaces.list({ subscribe: {}, page: { limit: PAGE_LIMIT } });
-    return {
-      items: page.entries,
-      hasMore: page.pageInfo.hasMore,
-      nextCursor: page.pageInfo.nextCursor,
-      releaseSubscription: () => page.subscription.release(),
-    };
-  },
-  listNext: async (paseo, cursor) => {
-    const page = await paseo.workspaces.list({ page: { limit: PAGE_LIMIT, cursor } });
-    return {
-      items: page.entries,
-      hasMore: page.pageInfo.hasMore,
-      nextCursor: page.pageInfo.nextCursor,
-    };
-  },
-};
-
 export interface Feed {
   invalidate(id: string): void;
   start(paseo: PaseoApi): Promise<void>;
@@ -162,6 +138,9 @@ export function createAgentFeed(onUpdate: (update: PaseoAgentUpdate) => void): F
   return new PagedFeed(agentFeedAdapter, onUpdate);
 }
 
-export function createWorkspaceFeed(onUpdate: (update: PaseoWorkspaceUpdate) => void): Feed {
-  return new PagedFeed(workspaceFeedAdapter, onUpdate);
+export function createWorkspaceFeed(
+  onUpdate: (update: PaseoWorkspaceUpdate) => void,
+  options?: WorkspaceFeedOptions,
+): Feed {
+  return new WorkspaceFeed([onUpdate], options);
 }
