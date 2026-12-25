@@ -1,0 +1,16 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    uses: hypnotox/paseo-plugin-core/.github/workflows/plugin-ci.yml@3a4f6f33527c717f0e4392a3d65d7e48b2295591

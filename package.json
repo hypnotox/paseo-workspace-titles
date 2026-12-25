@@ -1,0 +1,41 @@
+{
+  "name": "paseo-workspace-titles",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Keeps Paseo workspace and agent titles synced to the current topic.",
+  "license": "AGPL-3.0-only",
+  "author": "Josua Müller <hypnotox@pm.me>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hypnotox/paseo-workspace-titles.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "format": "biome check --linter-enabled=false --write",
+    "format:check": "biome check --linter-enabled=false",
+    "lint": "biome lint --error-on-warnings",
+    "deadcode": "knip",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm run deadcode && npm test"
+  },
+  "dependencies": {
+    "paseo-plugin-core": "https://codeload.github.com/hypnotox/paseo-plugin-core/tar.gz/3a4f6f33527c717f0e4392a3d65d7e48b2295591"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@getpaseo/plugin": "0.21.6",
+    "@types/node": "22",
+    "knip": "^6.55.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "i18next@26.3.0": "26.3.4",
+    "semver@7.8.5": "7.8.6"
+  }
+}

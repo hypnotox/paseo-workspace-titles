@@ -1,0 +1,44 @@
+{
+  "$schema": "https://biomejs.dev/schemas/latest/schema.json",
+  "files": {
+    "includes": [
+      "index.server.ts",
+      "server/**",
+      "tests/**",
+      "vitest.config.ts",
+      "biome.json",
+      "knip.json",
+      "package.json",
+      "paseo-plugin.json",
+      "tsconfig.json"
+    ]
+  },
+  "extends": ["paseo-plugin-core/config/biome-base.json"],
+  "overrides": [
+    {
+      "includes": ["index.server.ts", "server/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@getpaseo/client",
+                      "@getpaseo/client/*",
+                      "@getpaseo/protocol",
+                      "@getpaseo/protocol/*"
+                    ],
+                    "message": "Use the plugin SDK for this entry point. The paseo-plugin-core/sdk module is server-only."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

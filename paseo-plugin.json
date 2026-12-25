@@ -1,0 +1,9 @@
+{
+  "id": "hypnotox-workspace-titles",
+  "name": "Workspace titles",
+  "description": "Keeps Paseo workspace and agent titles synced to the current topic.",
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]],
+  "requirements": {
+    "paseo": ">=0.21.6"
+  }
+}
